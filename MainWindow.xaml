@@ -211,7 +211,12 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="32,0,0,0">
-                    <Button x:Name="OpenButton" Content="加入主 PPT" Click="OpenButton_Click" Style="{StaticResource FlatButton}" Height="34" Margin="0,0,8,0" />
+                    <Button x:Name="OpenButton" Content="加入主 PPT" Click="OpenButton_Click" Style="{StaticResource FlatButton}" Height="34" Margin="0,0,8,0"
+                            ToolTip="選一個簡報檔當主 PPT（按「開始放映」才由 PowerPoint 開啟）" />
+                    <Button x:Name="TakeOverButton" Content="接管已開啟" Click="TakeOverButton_Click" Style="{StaticResource FlatButton}" Height="34" Margin="0,0,8,0"
+                            ToolTip="把目前已經在 PowerPoint 開啟的簡報直接設為主 PPT，不必重新選檔" />
+                    <Button x:Name="UpdateButton" Content="更新" Click="UpdateButton_Click" Style="{StaticResource FlatButton}" Height="34" Margin="0,0,8,0"
+                            ToolTip="簡報改過之後按這個：重新讀取頁數與縮圖（主 PPT 或選取的素材）" />
                     <Button x:Name="StartShowButton" Content="開始放映" Click="StartShowButton_Click" Style="{StaticResource PrimaryButton}" Height="34" Margin="0,0,16,0" />
                     <Border Width="1" Height="26" Background="{DynamicResource LineBrush}" Margin="0,0,14,0" />
                     <Button x:Name="BlackButton" Content="黑屏" Click="BlackButton_Click" Style="{StaticResource FlatButton}" Height="34" Margin="0,0,8,0" />
@@ -508,7 +513,8 @@
                                     <ColumnDefinition Width="8" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <Button Grid.Column="0" x:Name="ReexportButton" Content="重新匯出" Click="ReexportMaterial_Click" Style="{StaticResource FlatButton}" Margin="0" />
+                                <Button Grid.Column="0" x:Name="ReexportButton" Content="更新素材" Click="ReexportMaterial_Click" Style="{StaticResource FlatButton}" Margin="0"
+                                        ToolTip="原始簡報或圖片改過之後按這個，重新讀取頁面" />
                                 <Button Grid.Column="2" x:Name="RemoveMaterialButton" Content="移除" Click="RemoveMaterial_Click" Style="{StaticResource FlatButton}" Margin="0" />
                             </Grid>
                         </StackPanel>

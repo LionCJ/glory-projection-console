@@ -815,6 +815,18 @@ public partial class MainWindow : Window
         pick.Click += (_, _) => OpenPresentation();
         menu.Items.Add(pick);
 
+        var takeOver = new MenuItem { Header = "接管已開啟的簡報…" };
+        takeOver.Click += (_, _) => TakeOverOpenPresentation();
+        menu.Items.Add(takeOver);
+
+        var refresh = new MenuItem
+        {
+            Header = "更新（重新讀取頁數與縮圖）",
+            IsEnabled = _mainPath is not null,
+        };
+        refresh.Click += (_, _) => UpdateMainPresentation();
+        menu.Items.Add(refresh);
+
         string? recent = _settings.LastPresentation;
         if (_mainPath is null && !string.IsNullOrEmpty(recent) && File.Exists(recent))
         {
@@ -838,12 +850,8 @@ public partial class MainWindow : Window
     {
         var menu = new ContextMenu();
 
-        var reexport = new MenuItem { Header = "重新匯出頁面", IsEnabled = !item.IsImage };
-        reexport.Click += (_, _) =>
-        {
-            _selected = _sources.FirstOrDefault(s => s.Material?.Id == item.Id);
-            ReexportMaterial_Click(this, new RoutedEventArgs());
-        };
+        var reexport = new MenuItem { Header = "更新（重新讀取原始檔）" };
+        reexport.Click += (_, _) => UpdateMaterial(item);
         menu.Items.Add(reexport);
 
         foreach (var group in _groups.Where(g => g.Id != item.GroupId))
@@ -2059,9 +2067,9 @@ public partial class MainWindow : Window
 
         if (string.IsNullOrEmpty(_ppt.PresentationPath) || !_ppt.HasLivePresentation)
         {
-            string? path = _mainPath is not null && File.Exists(_mainPath)
+            string? path = IsUsablePresentationPath(_mainPath)
                 ? _mainPath
-                : _ppt.PresentationPath is not null && File.Exists(_ppt.PresentationPath)
+                : IsUsablePresentationPath(_ppt.PresentationPath)
                     ? _ppt.PresentationPath
                     : null;
 
@@ -2074,7 +2082,7 @@ public partial class MainWindow : Window
                 }
 
                 path = _mainPath;
-                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                if (!IsUsablePresentationPath(path))
                 {
                     return false;
                 }
@@ -2595,6 +2603,295 @@ public partial class MainWindow : Window
         OpenPresentation();
     }
 
+    /// <summary>
+    /// 把「已經在 PowerPoint 開啟」的簡報直接設為主 PPT。
+    /// 現場最常見的情況：簡報已經開著在改，不想再翻一次資料夾找檔。
+    /// </summary>
+    private void TakeOverButton_Click(object sender, RoutedEventArgs e)
+    {
+        TakeOverOpenPresentation();
+    }
+
+    private bool TakeOverOpenPresentation()
+    {
+        if (_ppt.IsShowRunning)
+        {
+            MessageBox.Show(this, "放映進行中，請先按「結束放映」再更換主 PPT。",
+                "接管已開啟的簡報", MessageBoxButton.OK, MessageBoxImage.Information);
+            return false;
+        }
+
+        IReadOnlyList<OpenPresentationInfo> open;
+        Cursor = Cursors.Wait;
+        try
+        {
+            open = _ppt.ListOpenPresentations();
+        }
+        catch (Exception ex)
+        {
+            Log("讀取已開啟的簡報失敗：" + ex.Message);
+            open = Array.Empty<OpenPresentationInfo>();
+        }
+        finally
+        {
+            Cursor = Cursors.Arrow;
+        }
+
+        if (open.Count == 0)
+        {
+            Log("沒有偵測到已開啟的 PowerPoint 簡報。");
+            MessageBox.Show(this,
+                "沒有偵測到已經開啟的 PowerPoint 簡報。\n\n"
+                + "請先在 PowerPoint 打開要投影的簡報（存檔後），再按「接管已開啟」；\n"
+                + "若本來就沒有開著，請改用「加入主 PPT」選檔。",
+                "接管已開啟的簡報", MessageBoxButton.OK, MessageBoxImage.Information);
+            return false;
+        }
+
+        var dialog = new PresentationPickerDialog(open) { Owner = this };
+        if (dialog.ShowDialog() != true || dialog.Selected is null)
+        {
+            return false;
+        }
+
+        var pick = dialog.Selected;
+        string? folder = Path.GetDirectoryName(pick.FullName);
+        if (!string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder))
+        {
+            _settings.LastPresentationFolder = folder;
+        }
+
+        AddMainPresentation(pick.FullName);
+
+        // 直接把 PowerPoint 裡那份簡報接進來：之後按「開始放映」不用再開檔，
+        // 雲端（OneDrive／SharePoint）路徑在本機不存在，更不能再靠 Open 重開。
+        if (_ppt.TryAdoptOpenPresentation(pick.FullName))
+        {
+            Log($"已接管「{pick.Name}」（{pick.SlideCount} 頁），按「開始放映」直接投影這一份。");
+        }
+        else
+        {
+            Log($"已將「{pick.Name}」設為主 PPT，但沒能直接接管 PowerPoint 物件；"
+                + "按「開始放映」時會再嘗試開啟一次。");
+        }
+
+        if (!pick.Saved)
+        {
+            Log("提醒：這份簡報在 PowerPoint 裡還有未儲存的修改，投影前建議先存檔，免得版面與縮圖不一致。");
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 更新目前選取的投影源。簡報改過、存檔之後按這個，頁數與縮圖才會跟著換。
+    /// </summary>
+    private void UpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        var source = _selected ?? _live;
+
+        switch (source?.Kind)
+        {
+            case "main":
+                UpdateMainPresentation();
+                break;
+            case "material" when source.Material is not null:
+                UpdateMaterial(source.Material);
+                break;
+            case "material":
+                Log("這份素材沒有可用內容，請重新匯入。");
+                break;
+            default:
+                Log("「更新」用在主 PPT 與素材：簡報改過並存檔後按這裡，重新讀取頁數與縮圖。");
+                break;
+        }
+    }
+
+    /// <summary>
+    /// 放映中的「更新」：不中斷放映，只把頁數與縮圖重新讀一次。
+    /// 現場常有的情況是講到一半要改一頁，改完存檔就按這裡，
+    /// 結束放映會讓投影黑掉，所以這一條路徑一定不能碰開檔／關檔。
+    /// </summary>
+    private void RefreshMainWhileShowing()
+    {
+        if (!_ppt.HasLivePresentation)
+        {
+            MessageBox.Show(this,
+                "放映中的簡報已經被關閉或改成別的檔案，放映中無法重新讀取。\n\n"
+                + "請在 PowerPoint 重新開啟這份簡報後再按「更新」；\n"
+                + "若確定要換檔，請先按「結束放映」。",
+                "更新主 PPT", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        Cursor = Cursors.Wait;
+        try
+        {
+            // 舊縮圖是改動前的畫面，整批作廢；RefreshMainPreview 會重新匯出當前頁
+            PreparePreviewCache();
+
+            int pages = _ppt.TotalSlides;
+            Log(pages > 0
+                ? $"放映中已更新主 PPT：{Path.GetFileName(_mainPath)}，共 {pages} 頁（放映不中斷）。"
+                : $"放映中已更新主 PPT：{Path.GetFileName(_mainPath)}（放映不中斷）。");
+
+            RenderAll();
+        }
+        catch (Exception ex)
+        {
+            Log("放映中更新主 PPT 失敗：" + ex.Message);
+        }
+        finally
+        {
+            Cursor = Cursors.Arrow;
+        }
+    }
+
+    /// <summary>
+    /// 重新讀取主 PPT：先丟掉舊的 COM 參考，再開一次檔（PowerPoint 開著就接管它），
+    /// 然後把暫存縮圖全部作廢重新預取，這樣改過的頁數與版面才看得到。
+    /// </summary>
+    private void UpdateMainPresentation()
+    {
+        if (_mainPath is null)
+        {
+            Log("尚未加入主 PPT。請先按「加入主 PPT」或「接管已開啟」。");
+            return;
+        }
+
+        if (_ppt.IsShowRunning)
+        {
+            // 放映中不能重開檔（會中斷放映），但可以只重讀頁數與縮圖：
+            // PowerPoint 允許放映中匯出單頁，改過的畫面照樣拿得到。
+            RefreshMainWhileShowing();
+            return;
+        }
+
+        if (!IsWebLocation(_mainPath) && !File.Exists(_mainPath))
+        {
+            MessageBox.Show(this,
+                "找不到主 PPT 檔案：\n" + _mainPath + "\n\n若檔案已移動或改名，請重新「加入主 PPT」。",
+                "更新主 PPT", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        Cursor = Cursors.Wait;
+        try
+        {
+            _ppt.ForgetPresentation();
+            _ppt.Open(_mainPath);
+
+            // 舊的縮圖是上一版簡報的畫面，一定要整批作廢，不能沿用
+            PreparePreviewCache();
+
+            int pages = _ppt.TotalSlides;
+            Log(pages > 0
+                ? $"已更新主 PPT：{Path.GetFileName(_mainPath)}，共 {pages} 頁。"
+                : $"已更新主 PPT：{Path.GetFileName(_mainPath)}。");
+        }
+        catch (Exception ex)
+        {
+            Log("更新主 PPT 失敗：" + ex.Message);
+            MessageBox.Show(this,
+                "更新主 PPT 失敗：\n\n" + ex.Message + "\n\n若該檔正在 PowerPoint 中開啟，請先在那裡存檔再按一次「更新」。",
+                "更新主 PPT", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            Cursor = Cursors.Arrow;
+        }
+
+        RenderAll();
+    }
+
+    /// <summary>
+    /// 重新讀取素材的原始檔：簡報重新逐頁轉圖，圖片則直接重新複製。
+    /// 素材卡是整張可點的按鈕，塞不進小按鈕，所以入口放在右鍵選單與工具列「更新」。
+    /// </summary>
+    private bool UpdateMaterial(MaterialItem item)
+    {
+        if (!File.Exists(item.SourcePath))
+        {
+            Log($"找不到原始檔，無法更新「{item.Name}」：{item.SourcePath}");
+            MessageBox.Show(this,
+                "找不到素材的原始檔：\n" + item.SourcePath
+                + "\n\n若檔案已移動或改名，請「移除素材」後重新匯入。",
+                "更新素材", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+
+        int width = _target?.Width ?? 1920;
+        int height = _target?.Height ?? 1080;
+        Cursor = Cursors.Wait;
+
+        try
+        {
+            string oldFolder = item.Folder;
+            string folder = MaterialStore.NewImageFolder(item.Name);
+
+            if (item.IsImage)
+            {
+                string destination = Path.Combine(folder, "p001" + Path.GetExtension(item.SourcePath).ToLowerInvariant());
+                File.Copy(item.SourcePath, destination, true);
+                item.Pages = new List<string> { destination };
+                Log($"已更新圖片素材「{item.Name}」。");
+            }
+            else
+            {
+                int count = _ppt.ExportSlides(item.SourcePath, folder, width, height);
+                var pages = Directory.GetFiles(folder, "p*.png")
+                    .OrderBy(p => p, StringComparer.Ordinal)
+                    .ToList();
+
+                if (pages.Count == 0)
+                {
+                    throw new InvalidOperationException($"「{item.Name}」沒有匯出任何頁面。");
+                }
+
+                item.Pages = pages;
+                Log($"已更新素材「{item.Name}」，共 {count} 頁。");
+            }
+
+            item.Folder = folder;
+            item.Added = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+
+            if (!string.IsNullOrEmpty(oldFolder) && oldFolder != folder)
+            {
+                try
+                {
+                    Directory.Delete(oldFolder, true);
+                }
+                catch
+                {
+                    // 舊資料夾被佔用就留著，不影響新頁面
+                }
+            }
+
+            SaveLibrary();
+
+            if (_live?.Material is not null && _live.Material.Id == item.Id)
+            {
+                _live.PageIndex = Math.Clamp(_live.PageIndex, 0, Math.Max(0, item.Pages.Count - 1));
+                if (_materialProjectionActive)
+                {
+                    ShowMaterialPage();
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log("更新素材失敗：" + ex.Message);
+            return false;
+        }
+        finally
+        {
+            Cursor = Cursors.Arrow;
+            RenderAll();
+        }
+    }
+
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new SettingsWindow(_settings)
@@ -2662,6 +2959,21 @@ public partial class MainWindow : Window
 
     private static string? ExistingFolder(string? path) =>
         !string.IsNullOrWhiteSpace(path) && Directory.Exists(path) ? path : null;
+
+    /// <summary>
+    /// OneDrive／SharePoint 上的簡報，PowerPoint 回報的 FullName 是 https 網址而不是本機路徑；
+    /// 這種情況不能用 File.Exists 判斷，交給 PowerPoint 自己開。
+    /// </summary>
+    private static bool IsWebLocation(string path) =>
+        path.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+        || path.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 這個路徑能不能拿去放映。雲端簡報（OneDrive／SharePoint）在 PowerPoint 裡的 FullName
+    /// 是 https URL，本機沒有這個檔案，不能用 File.Exists 判斷，否則接管完再按放映會又彈選檔。
+    /// </summary>
+    private static bool IsUsablePresentationPath(string? path) =>
+        !string.IsNullOrWhiteSpace(path) && (IsWebLocation(path) || File.Exists(path));
 
     private bool LooksLikeMirror()
     {
@@ -3487,67 +3799,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (item.IsImage)
-        {
-            Log("這是圖片素材，沒有需要重新匯出的頁面。要換圖請「移除」後重新匯入。");
-            return;
-        }
-
-        if (!File.Exists(item.SourcePath))
-        {
-            Log($"找不到原始檔：{item.SourcePath}");
-            return;
-        }
-
-        int width = _target?.Width ?? 1920;
-        int height = _target?.Height ?? 1080;
-        Cursor = Cursors.Wait;
-
-        try
-        {
-            string oldFolder = item.Folder;
-            string folder = MaterialStore.NewImageFolder(item.Name);
-            int count = _ppt.ExportSlides(item.SourcePath, folder, width, height);
-
-            item.Pages = Directory.GetFiles(folder, "p*.png")
-                .OrderBy(p => p, StringComparer.Ordinal)
-                .ToList();
-            item.Folder = folder;
-            item.Added = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
-
-            if (!string.IsNullOrEmpty(oldFolder) && oldFolder != folder)
-            {
-                try
-                {
-                    Directory.Delete(oldFolder, true);
-                }
-                catch
-                {
-                    // 舊資料夾被佔用就留著，不影響新頁面
-                }
-            }
-
-            SaveLibrary();
-            if (_live?.Material is not null)
-            {
-                _live.PageIndex = Math.Clamp(_live.PageIndex, 0, Math.Max(0, _live.Material.Pages.Count - 1));
-                if (_materialProjectionActive)
-                {
-                    ShowMaterialPage();
-                }
-            }
-
-            Log($"已重新匯出「{item.Name}」，共 {count} 頁。");
-            RenderAll();
-        }
-        catch (Exception ex)
-        {
-            Log(ex.Message);
-        }
-        finally
-        {
-            Cursor = Cursors.Arrow;
-        }
+        UpdateMaterial(item);
     }
 
     private void RemoveMaterial_Click(object sender, RoutedEventArgs e)

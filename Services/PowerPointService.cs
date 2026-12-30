@@ -9,6 +9,22 @@ public sealed class PowerPointException : Exception
     }
 }
 
+/// <summary>PowerPoint 目前開著的其中一份簡報（供「接管已開啟」挑選）。</summary>
+public sealed class OpenPresentationInfo
+{
+    public string Name { get; init; } = string.Empty;
+    public string FullName { get; init; } = string.Empty;
+    public int SlideCount { get; init; }
+    public bool Saved { get; init; } = true;
+
+    /// <summary>從未存檔過的新簡報沒有路徑，接管前必須先存檔。</summary>
+    public bool CanTakeOver => !string.IsNullOrWhiteSpace(FullName);
+
+    public string SlideText => SlideCount > 0 ? "共 " + SlideCount + " 頁" : "頁數未知";
+
+    public override string ToString() => Name;
+}
+
 /// <summary>
 /// PowerPoint 放映控制。採晚綁定（dynamic + ProgID），不依賴特定 Office 版本的 Interop 組件。
 /// 全部呼叫都在建立 PowerPoint 的同一條 STA 執行緒（WPF UI 執行緒）上完成。
@@ -238,6 +254,13 @@ public sealed class PowerPointService
             throw new PowerPointException("未偵測到 PowerPoint。請先安裝 Microsoft PowerPoint 桌面版（2019、2021 或 365）。");
         }
 
+        // 使用者自己開著 PowerPoint 時優先接管那個實例：
+        // 這樣「已經打開的簡報」才列得出來，也不會出現兩個 PowerPoint 搶同一份檔。
+        if (TryAttachRunningApplication())
+        {
+            return;
+        }
+
         _app = Activator.CreateInstance(type);
         if (_app is null)
         {
@@ -246,6 +269,274 @@ public sealed class PowerPointService
 
         // PowerPoint 必須可見才能正常放映
         _app.Visible = -1;
+    }
+
+    /// <summary>
+    /// 接管「已經在執行」的 PowerPoint（使用者自己開著編輯的那個），不會另外啟動一個。
+    /// 取不到就回 false，由呼叫端決定要不要新建實例。
+    /// 實測：PowerPoint 是單實例應用，Activator 取得的就是正在跑的那一個（含它開著的簡報），
+    /// 所以不必繞去執行物件表（ROT）；只要確認它真的在跑，避免為了查詢而把它啟動起來。
+    /// </summary>
+    public bool TryAttachRunningApplication()
+    {
+        if (_app is not null && ApplicationAlive(_app))
+        {
+            return true;
+        }
+
+        if (!IsPowerPointProcessRunning())
+        {
+            return false;
+        }
+
+        var instance = GetActivePowerPointInstance(out string error);
+        if (instance is null)
+        {
+            AppLog.Warn("接管執行中的 PowerPoint 失敗：" + error, null, "PPT");
+            return false;
+        }
+
+        try
+        {
+            dynamic app = instance;
+            _ = app.Version;   // 確認不是殘留的失效參考
+
+            // PowerPoint 必須可見才能正常放映
+            app.Visible = -1;
+
+            _presentation = null;
+            _show = null;
+            _running = false;
+            _showHwnd = IntPtr.Zero;
+            _app = app;
+
+            int count = -1;
+            try
+            {
+                count = Convert.ToInt32(app.Presentations.Count);
+            }
+            catch
+            {
+                // 頁數稍後由 ListOpenPresentations 再讀
+            }
+
+            AppLog.Info($"已接管執行中的 PowerPoint（開著 {count} 份簡報）。", "PPT");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("接管執行中的 PowerPoint 失敗：" + ex.Message, ex, "PPT");
+            return false;
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("oleaut32.dll", PreserveSig = false)]
+    private static extern void GetActiveObject(
+        ref Guid rclsid,
+        IntPtr reserved,
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Interface)]
+        out object ppunk);
+
+    [System.Runtime.InteropServices.DllImport("ole32.dll")]
+    private static extern int OleInitialize(IntPtr pvReserved);
+
+    [ThreadStatic]
+    private static bool _oleInitialized;
+
+    /// <summary>
+    /// 取「執行中的 PowerPoint」前必須先做 OLE 初始化。
+    /// WPF 的 UI 執行緒只做了 CoInitialize（STA），沒有 OleInitialize；
+    /// 少了這一步，GetActiveObject 一律回 MK_E_UNAVAILABLE（0x800401E3），
+    /// 看起來就像「使用者明明開著 PowerPoint 卻抓不到」。2026-12-29 現場實測確認。
+    /// </summary>
+    private static void EnsureOleInitialized()
+    {
+        if (_oleInitialized)
+        {
+            return;
+        }
+
+        try
+        {
+            // 重複呼叫只是增加參考次數，不會出錯；刻意不做 OleUninitialize。
+            OleInitialize(IntPtr.Zero);
+        }
+        catch
+        {
+            // 初始化失敗就讓後續的接管自己回報
+        }
+
+        _oleInitialized = true;
+    }
+
+    /// <summary>
+    /// 取得「正在執行」的 PowerPoint 物件。兩段式保險，任何一段成功就回傳：
+    /// 1) oleaut32 的 GetActiveObject（.NET 8 已移除 Marshal.GetActiveObject，改直接 P/Invoke）；
+    /// 2) Visual Basic 的 Interaction.GetObject（走執行物件表）。
+    /// 兩者都不啟動新實例：一旦多開一個空白 PowerPoint，使用者的簡報就列不出來（2026-12-29 現場踩到）。
+    /// </summary>
+    private static object? GetActivePowerPointInstance(out string error)
+    {
+        error = string.Empty;
+
+        var type = Type.GetTypeFromProgID("PowerPoint.Application");
+        if (type is null)
+        {
+            error = "找不到 PowerPoint.Application（PowerPoint 未安裝或未註冊）";
+            return null;
+        }
+
+        EnsureOleInitialized();
+
+        try
+        {
+            var clsid = type.GUID;
+            GetActiveObject(ref clsid, IntPtr.Zero, out object active);
+            if (active is not null)
+            {
+                return active;
+            }
+
+            error = "GetActiveObject 回 null";
+        }
+        catch (Exception ex)
+        {
+            error = "GetActiveObject: " + ex.Message;
+        }
+
+        try
+        {
+            var vb = Microsoft.VisualBasic.Interaction.GetObject(null, "PowerPoint.Application");
+            if (vb is not null)
+            {
+                return vb;
+            }
+
+            error += " ／ VB GetObject 回 null";
+        }
+        catch (Exception ex)
+        {
+            error += " ／ VB GetObject: " + ex.Message;
+        }
+
+        return null;
+    }
+
+    private static bool IsPowerPointProcessRunning()
+    {
+        try
+        {
+            return System.Diagnostics.Process.GetProcessesByName("POWERPNT").Length > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 列出 PowerPoint 目前開著的簡報。PowerPoint 沒在跑就回空清單（不會為了查詢而啟動它）。
+    /// </summary>
+    public IReadOnlyList<OpenPresentationInfo> ListOpenPresentations()
+    {
+        var list = new List<OpenPresentationInfo>();
+
+        if (!TryAttachRunningApplication())
+        {
+            return list;
+        }
+
+        try
+        {
+            int count = Convert.ToInt32(_app.Presentations.Count);
+            for (int i = 1; i <= count; i++)
+            {
+                try
+                {
+                    dynamic pres = _app.Presentations.Item(i);
+                    int slides = 0;
+                    bool saved = true;
+
+                    try
+                    {
+                        slides = Convert.ToInt32(pres.Slides.Count);
+                    }
+                    catch
+                    {
+                        // 有些狀態下取不到頁數（例如正在存檔），不影響接管
+                    }
+
+                    try
+                    {
+                        saved = Convert.ToBoolean(pres.Saved);
+                    }
+                    catch
+                    {
+                        saved = true;
+                    }
+
+                    list.Add(new OpenPresentationInfo
+                    {
+                        Name = Convert.ToString(pres.Name) ?? "(未命名)",
+                        FullName = Convert.ToString(pres.FullName) ?? string.Empty,
+                        SlideCount = slides,
+                        Saved = saved,
+                    });
+                }
+                catch
+                {
+                    // 單一簡報讀不到就跳過，不要讓整個清單失敗
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // PowerPoint 中途被關掉、或 COM 忙碌：回目前已經拿到的部分
+            AppLog.Warn("列出已開啟簡報時中斷：" + ex.Message, ex, "PPT");
+        }
+
+        if (list.Count > 0)
+        {
+            AppLog.Info("已開啟簡報：" + string.Join("；", list.Select(p => $"{p.Name}（{p.SlideCount} 頁）")), "PPT");
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// 接管 PowerPoint 裡「已經開著」的那一份簡報：直接把 COM 物件接進來，
+    /// 之後按「開始放映」不必再 Open 一次（雲端／OneDrive 簡報尤其重要，
+    /// 重開會重新下載甚至失敗）。
+    /// </summary>
+    public bool TryAdoptOpenPresentation(string fullNameOrPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullNameOrPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (_app is null || !ApplicationAlive(_app))
+            {
+                if (!TryAttachRunningApplication())
+                {
+                    return false;
+                }
+            }
+
+            if (TryAttachExisting(fullNameOrPath))
+            {
+                AppLog.Info("已接管開啟中的簡報：" + fullNameOrPath, "PPT");
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("接管開啟中的簡報失敗：" + ex.Message, ex, "PPT");
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -258,9 +549,23 @@ public sealed class PowerPointService
             int count = Convert.ToInt32(_app.Presentations.Count);
             for (int i = 1; i <= count; i++)
             {
-                dynamic pres = _app.Presentations.Item(i);
-                string full = Convert.ToString(pres.FullName) ?? string.Empty;
-                if (string.Equals(full, path, StringComparison.OrdinalIgnoreCase))
+                dynamic pres;
+                string full;
+                try
+                {
+                    pres = _app.Presentations.Item(i);
+                    full = Convert.ToString(pres.FullName) ?? string.Empty;
+                }
+                catch
+                {
+                    // 2026-12-30 實測：PowerPoint 偶爾會殘留「已關閉但仍在清單裡」的簡報，
+                    // 存取它會丟 automation rights are not granted。以前這個例外會中斷整個迴圈，
+                    // 導致後面真正開著的簡報永遠比對不到，接管就變成「沒能直接接管」。
+                    // 現在改成單獨跳過那一份，繼續比對下一份。
+                    continue;
+                }
+
+                if (string.Equals(full.Trim(), path.Trim(), StringComparison.OrdinalIgnoreCase))
                 {
                     _presentation = pres;
                     PresentationPath = path;

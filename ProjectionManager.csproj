@@ -11,8 +11,9 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>ProjectionManager</AssemblyName>
     <RootNamespace>ProjectionManager</RootNamespace>
-    <!-- dist 是交付打包目錄，內含遞迴複製的舊版資料；不得進入編譯與預設項目掃描。 -->
-    <DefaultItemExcludes>$(DefaultItemExcludes);dist\**;obj_corrupt_*\**;tests\artifacts\**</DefaultItemExcludes>
+    <!-- dist 是交付打包目錄，內含遞迴複製的舊版資料；tests 放探針與臨時小程式，
+         兩者都不得進入編譯與預設項目掃描（否則 tests 內產生的 AssemblyInfo.cs 會造成 CS0579 重複屬性）。 -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);dist\**;obj_corrupt_*\**;tests\**</DefaultItemExcludes>
     <AssemblyTitle>Glory 榮耀</AssemblyTitle>
     <Product>Glory 榮耀</Product>
     <Description>Glory 榮耀 · 投影控制台</Description>
